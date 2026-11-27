@@ -21,15 +21,12 @@ instances of a set in a single run.
    32 KiB before it. Every form/filter pair is screened by zlib level 6 and
    the smallest wins.
 4. **Deflate** the winner with an optimal-parse encoder in the manner of
-   zopfli: hash-chain LZ77 (search effort follows the data's size) returning
-   a Pareto frontier of up to 4 match candidates per position, one optimal
-   parse under the fixed Huffman costs plus four refinement parses under
-   the dynamic lengths each parse's frequencies give, then the token stream
-   split into blocks by cost — split points every 128 tokens, recursion
-   depth 2, each candidate split weighed by the exact bit cost of the two
-   blocks it makes — and each block written with whichever of fixed or
-   dynamic Huffman (length-limited to 15 bits) is smaller — and keep
-   whichever of that or zlib level 9 is smaller.
+   zopfli: hash-chain LZ77 (search effort follows the data's size), one
+   optimal parse under the fixed Huffman costs plus four refinement parses
+   under the dynamic lengths each parse's frequencies give, then the token
+   stream split into blocks of 8,192 tokens and each block written with
+   whichever of fixed or dynamic Huffman (length-limited to 15 bits) is
+   smaller — and keep whichever of that or zlib level 9 is smaller.
 
 ## Properties
 
@@ -42,11 +39,11 @@ instances of a set in a single run.
 
 ## Practice-set result (kit scorer, 27 Nov 2026)
 
-- Total **745,639** (house baseline fixed-paeth: **420,399**; reference
+- Total **718,326** (house baseline fixed-paeth: **420,399**; reference
   compressor: ~760–790 per instance). All 8 instances answered, exact.
-- Per instance: i001 755,327 · i002 744,113 · i003 728,339 · i004 745,431 ·
-  i005 787,566 · i006 730,110 · i007 718,889 · i008 755,341.
-- Two runs write byte-identical outputs. One run takes ~51 s wall on one
+- Per instance: i001 718,370 · i002 713,372 · i003 712,651 · i004 726,315 ·
+  i005 742,251 · i006 717,698 · i007 701,871 · i008 714,083.
+- Two runs write byte-identical outputs. One run takes ~41 s wall on one
   core (60 s wall budget); the program reads no clock.
 
 ## Local test (practice set)

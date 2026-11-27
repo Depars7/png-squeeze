@@ -4,8 +4,7 @@
 // colour form (palette / grey / RGB / RGBA, with a tRNS key when the alpha
 // allows it), pick each row's filter (fixed, minimum-sum, or brute force
 // weighed by zlib), then deflate with an optimal-parse encoder (zopfli-style:
-// hash-chain LZ77 with a multi-candidate frontier per position, optimal
-// parsing with refinement passes, per-block dynamic Huffman) and
+// hash-chain LZ77, two-pass optimal parsing, per-block dynamic Huffman) and
 // keep whichever of that or zlib level 9 is smaller. Everything runs from
 // this one file: Node 22 built-ins only, nothing installed, no network, no
 // clock reads, no files outside /input, /output and this program.
@@ -493,17 +492,6 @@ const DIST_CODE_OF_DIST = (() => {
   return t;
 })();
 
-// Fixed-Huffman distance cost (5 bits for the code + its extra bits),
-// monotonic in the distance: the dominance order the match frontier uses.
-const FIXED_DIST_COST = (() => {
-  const t = new Int32Array(32769);
-  for (let d = 1; d <= 32768; d++) t[d] = 5 + DIST_EXTRA[DIST_CODE_OF_DIST[d]];
-  return t;
-})();
-
-// How many matches the frontier keeps per position at most.
-const MAXCAND = 4;
-
 // Fixed Huffman code lengths (RFC 1951 section 3.2.6).
 const FIXED_LITLEN = (() => {
   const t = new Uint8Array(288);
@@ -532,110 +520,58 @@ function distCostTable(distLengths) {
 
 // ---------------------------------------------------------------- LZ77 match search
 
-// For every position, the Pareto frontier of its matches (length 3..258,
-// distance 1..32768): up to MAXCAND (length, distance) pairs, packed as
-// length | distance << 9 in a flat array — position i's candidates live at
-// [i * MAXCAND, i * MAXCAND + MAXCAND), 0 meaning absent. A candidate
-// survives iff no other candidate is at least as long at no greater fixed
-// distance cost: a shorter match at a much cheaper distance often beats a
-// longer match at an expensive one, and the optimal parse can only choose
-// among the candidates it is given. The chains are walked in recency order
-// and cut short by maxChain and by a match long enough (niceLen) to stop
-// looking; a candidate is only measured in full when it could join the
-// frontier (the byte past the best length among the frontier's entries at
-// no greater cost must match, or it is dominated). A work budget fixed by
-// the data's size, never by the clock.
-function findMatchesMulti(data, maxChain, niceLen) {
+// For every position, the longest match (length 3..258, distance 1..32768)
+// the hash chains find, packed as length | distance << 9, or 0. The chains
+// are walked in recency order and cut short by maxChain and by a match long
+// enough (niceLen) to stop looking: a work budget fixed by the data's size,
+// never by the clock.
+function findMatches(data, maxChain, niceLen) {
   const n = data.length;
   const head = new Int32Array(65536).fill(-1);
   const prev = new Int32Array(n);
-  const cand = new Int32Array(n * MAXCAND);
-  const fLen = new Int32Array(MAXCAND);
-  const fDist = new Int32Array(MAXCAND);
-  const fCost = new Int32Array(MAXCAND);
+  const matches = new Int32Array(n);
   for (let i = 0; i + 2 < n; i++) {
     const h = ((data[i] << 10) ^ (data[i + 1] << 5) ^ data[i + 2]) & 0xffff;
     const maxPossible = Math.min(258, n - i);
-    let fCount = 0;
     let bestLen = 0;
+    let bestDist = 0;
     if (maxPossible >= 3) {
-      let c = head[h];
+      let cand = head[h];
       let count = 0;
-      while (c >= 0 && count < maxChain && bestLen < niceLen) {
-        const dist = i - c;
+      while (cand >= 0 && count < maxChain) {
+        const dist = i - cand;
         if (dist > 32768) break;
-        const cc = FIXED_DIST_COST[dist];
-        // Best length among the frontier's entries at no greater cost.
-        let B = 0;
-        for (let k = 0; k < fCount; k++) {
-          if (fCost[k] <= cc && fLen[k] > B) B = fLen[k];
-        }
-        if (B < maxPossible && data[c + B] === data[i + B]) {
+        // The byte past the best match so far decides fast: a candidate
+        // that differs there cannot beat it.
+        if (bestLen < maxPossible && data[cand + bestLen] === data[i + bestLen]) {
           let len = 0;
-          while (len < maxPossible && data[c + len] === data[i + len]) len++;
-          if (len >= 3) {
-            let dominated = false;
-            for (let k = 0; k < fCount; k++) {
-              if (fLen[k] >= len && fCost[k] <= cc) {
-                dominated = true;
-                break;
-              }
-            }
-            if (!dominated) {
-              let w = 0;
-              for (let k = 0; k < fCount; k++) {
-                if (!(len >= fLen[k] && cc <= fCost[k])) {
-                  fLen[w] = fLen[k];
-                  fDist[w] = fDist[k];
-                  fCost[w] = fCost[k];
-                  w++;
-                }
-              }
-              fCount = w;
-              if (fCount < MAXCAND) {
-                fLen[fCount] = len;
-                fDist[fCount] = dist;
-                fCost[fCount] = cc;
-                fCount++;
-              } else {
-                // Full: keep the longest entries; replace the shortest
-                // when the new one is longer than it.
-                let mi = 0;
-                for (let k = 1; k < fCount; k++) {
-                  if (fLen[k] < fLen[mi]) mi = k;
-                }
-                if (len > fLen[mi]) {
-                  fLen[mi] = len;
-                  fDist[mi] = dist;
-                  fCost[mi] = cc;
-                }
-              }
-              if (len > bestLen) bestLen = len;
-            }
+          while (len < maxPossible && data[cand + len] === data[i + len]) len++;
+          if (len > bestLen) {
+            bestLen = len;
+            bestDist = dist;
+            if (len >= niceLen || len === maxPossible) break;
           }
         }
-        c = prev[c];
+        cand = prev[cand];
         count++;
       }
     }
-    const base = i * MAXCAND;
-    for (let k = 0; k < fCount; k++) cand[base + k] = fLen[k] | (fDist[k] << 9);
+    if (bestLen >= 3) matches[i] = bestLen | (bestDist << 9);
     prev[i] = head[h];
     head[h] = i;
   }
-  return cand;
+  return matches;
 }
 
 // ---------------------------------------------------------------- Optimal parsing
 
 // The cheapest token stream over `data` under a cost model (litLengths for
 // literals and length codes, distLengths for distance codes), given the
-// match frontiers findMatchesMulti found. Tokens come back in typed arrays:
-// for each token, isMatch, the literal byte or the match length, and the
-// distance. Per candidate only lengths at a length code's top (and the
-// candidate's own longest length) are tried, which keeps the search to at
-// most 29 lengths per candidate. Returns the total cost too, for testing.
-function optimalParseMulti(data, cand, litLengths, distLengths) {
+// matches findMatches found. Tokens come back in typed arrays: for each
+// token, isMatch, the literal byte or the match length, and the distance.
+// Only lengths at a length code's top (and the match's own longest length)
+// are tried per position, which keeps the search to at most 29 lengths.
+function optimalParse(data, matches, litLengths, distLengths) {
   const n = data.length;
   const litCost = new Float64Array(288);
   for (let s = 0; s < 288; s++) litCost[s] = litLengths[s] > 0 ? litLengths[s] : 15;
@@ -653,10 +589,8 @@ function optimalParseMulti(data, cand, litLengths, distLengths) {
       costs[i + 1] = lc;
       choice[i + 1] = 0;
     }
-    const base = i * MAXCAND;
-    for (let k = 0; k < MAXCAND; k++) {
-      const m = cand[base + k];
-      if (m === 0) break;
+    const m = matches[i];
+    if (m !== 0) {
       const len = m & 511;
       const dist = m >>> 9;
       const dc = distCost[DIST_CODE_OF_DIST[dist]];
@@ -702,7 +636,7 @@ function optimalParseMulti(data, cand, litLengths, distLengths) {
       i -= c & 511;
     }
   }
-  return { isMatch, lit, len: lenA, dist: distA, count, cost: costs[n] };
+  return { isMatch, lit, len: lenA, dist: distA, count };
 }
 
 // ---------------------------------------------------------------- Huffman codes
@@ -1100,142 +1034,34 @@ function encodeBlock(tok, from, to, bfinal, fixed) {
   return w;
 }
 
-// Bit cost of one DEFLATE block over the token slice [from, to): the
-// dynamic cost (header + tokens under that slice's own Huffman lengths)
-// and the fixed cost, and the smaller of the two. Used to decide where to
-// split blocks: a split wins when the two halves together cost fewer bits
-// than the whole. Computed arithmetically, without writing bits — it must
-// agree with encodeBlock's bit count for the same slice.
-function blockCost(tok, from, to) {
-  const { litFreq, distFreq } = tokenFreqs(tok, from, to);
-  const litLengths = huffmanLengths(litFreq, 15);
-  const distLengths = huffmanLengths(distFreq, 15);
-  let hlit = 257;
-  for (let s = 287; s >= 257; s--) {
-    if (litLengths[s] > 0) {
-      hlit = s + 1;
-      break;
-    }
-  }
-  let hdist = 1;
-  for (let s = 31; s >= 1; s--) {
-    if (distLengths[s] > 0) {
-      hdist = s + 1;
-      break;
-    }
-  }
-  const all = new Uint8Array(hlit + hdist);
-  all.set(litLengths.subarray(0, hlit), 0);
-  all.set(distLengths.subarray(0, hdist), hlit);
-  const rle = rleLengths(all, all.length);
-  const clFreq = new Int32Array(19);
-  for (const [s] of rle) clFreq[s]++;
-  const clLengths = huffmanLengths(clFreq, 7);
-  let hclen = 4;
-  for (let i = 18; i >= 4; i--) {
-    if (clLengths[CL_ORDER[i]] > 0) {
-      hclen = i + 1;
-      break;
-    }
-  }
-  // Dynamic header bits: BFINAL+BTYPE (3), HLIT (5), HDIST (5), HCLEN (4),
-  // the code-length code's lengths (3 each), and the RLE symbols.
-  let dyn = 3 + 5 + 5 + 4 + hclen * 3;
-  for (const [s] of rle) {
-    dyn += clLengths[s];
-    if (s === 16) dyn += 2;
-    else if (s === 17) dyn += 3;
-    else if (s === 18) dyn += 7;
-  }
-  let fix = 3;
-  for (let k = from; k < to; k++) {
-    if (tok.isMatch[k]) {
-      const lc = LEN_CODE_OF_LEN[tok.len[k]];
-      const le = LEN_EXTRA[lc - 257];
-      dyn += litLengths[lc] + le;
-      fix += FIXED_LITLEN[lc] + le;
-      const dc = DIST_CODE_OF_DIST[tok.dist[k]];
-      const de = DIST_EXTRA[dc];
-      dyn += distLengths[dc] + de;
-      fix += 5 + de;
-    } else {
-      const s = tok.lit[k];
-      dyn += litLengths[s];
-      fix += FIXED_LITLEN[s];
-    }
-  }
-  dyn += litLengths[256];
-  fix += FIXED_LITLEN[256];
-  return { dyn, fix, best: dyn < fix ? dyn : fix };
-}
-
-// Split a token stream into blocks by cost: within each window of at most
-// 8192 tokens, try split points every 128 tokens and split where the two
-// halves together cost fewer bits than the whole (recurse at most twice).
-// Returns the [from, to) token ranges.
-function splitBlocks(tok) {
-  const ranges = [];
-  const MAXB = 8192;
-  const MINB = 128;
-  const STEP = 128;
-  const splitRange = (from, to, depth) => {
-    if (to - from <= MINB || depth >= 2) {
-      ranges.push([from, to]);
-      return;
-    }
-    const whole = blockCost(tok, from, to).best;
-    let bestSplit = -1;
-    let bestCost = whole;
-    for (let s = from + STEP; s < to; s += STEP) {
-      const c = blockCost(tok, from, s).best + blockCost(tok, s, to).best;
-      if (c < bestCost) {
-        bestCost = c;
-        bestSplit = s;
-      }
-    }
-    if (bestSplit === -1) {
-      ranges.push([from, to]);
-      return;
-    }
-    splitRange(from, bestSplit, depth + 1);
-    splitRange(bestSplit, to, depth + 1);
-  };
-  for (let w = 0; w < tok.count; w += MAXB) {
-    splitRange(w, Math.min(tok.count, w + MAXB), 0);
-  }
-  return ranges;
-}
-
 // ---------------------------------------------------------------- Optimal deflate
 
-// A whole zlib stream of `data` by optimal parsing: hash-chain LZ77 with a
-// multi-candidate frontier per position, a first parse under the fixed
-// Huffman costs, then four refinement parses under the dynamic lengths each
-// parse's frequencies give, then each block of at most 8,192 tokens written
-// with whichever of fixed or dynamic Huffman is smaller. The search effort
-// follows the data's size, never the clock.
+// A whole zlib stream of `data` by optimal parsing: hash-chain LZ77, a
+// first parse under the fixed Huffman costs, a second under the dynamic
+// lengths the first parse's frequencies give, then each block of at most
+// 65,536 tokens written with whichever of fixed or dynamic Huffman is
+// smaller. The search effort follows the data's size, never the clock.
 function deflateOptimal(data) {
   const n = data.length;
   const small = n <= 1000000;
-  const maxChain = small ? 512 : n <= 3000000 ? 256 : 128;
-  const niceLen = 258;
-  const matches = findMatchesMulti(data, maxChain, niceLen);
-  let tok = optimalParseMulti(data, matches, FIXED_LITLEN, FIXED_DIST);
+  const maxChain = small ? 256 : n <= 3000000 ? 128 : 64;
+  const niceLen = 128;
+  const matches = findMatches(data, maxChain, niceLen);
+  let tok = optimalParse(data, matches, FIXED_LITLEN, FIXED_DIST);
   for (let pass = 0; pass < 4; pass++) {
     const { litFreq, distFreq } = tokenFreqs(tok, 0, tok.count);
     const litLengths = huffmanLengths(litFreq, 15);
     const distLengths = huffmanLengths(distFreq, 15);
-    tok = optimalParseMulti(data, matches, litLengths, distLengths);
+    tok = optimalParse(data, matches, litLengths, distLengths);
   }
-  // One continuous bit stream over the blocks: the token stream is split
-  // by cost (splitBlocks), and each block is written with whichever of
-  // fixed or dynamic Huffman is smaller (compared in bits, since the
-  // stream's partial byte is shared); only the last block is padded out
-  // to a byte boundary.
+  // One continuous bit stream over the blocks: each block is written with
+  // whichever of fixed or dynamic Huffman is smaller (compared in bits,
+  // since the stream's partial byte is shared), and only the last block is
+  // padded out to a byte boundary.
   const stream = new BitWriter(Math.max(4096, n));
-  const ranges = splitBlocks(tok);
-  for (let r = 0; r < ranges.length; r++) {
-    const [from, to] = ranges[r];
+  const BLOCK_TOKENS = 8192;
+  for (let from = 0; from < tok.count; from += BLOCK_TOKENS) {
+    const to = Math.min(tok.count, from + BLOCK_TOKENS);
     const bfinal = to === tok.count ? 1 : 0;
     const dyn = encodeBlock(tok, from, to, bfinal, false);
     const fix = encodeBlock(tok, from, to, bfinal, true);
